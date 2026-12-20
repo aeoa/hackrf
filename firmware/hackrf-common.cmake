@@ -56,7 +56,10 @@ ExternalProject_Add(libopencm3_${PROJECT_NAME}
 
 if (NOT DEFINED VERSION)
 	execute_process(
-		COMMAND git describe --always --dirty
+		# Commit hash only: firmware_info.version_string holds 31 characters,
+		# and a full describe ("git-<tag>-<n>-g<hash>-dirty") was truncated,
+		# losing the hash and the -dirty marker.
+		COMMAND git describe --always --dirty --abbrev=8 --exclude=*
 		WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
 		RESULT_VARIABLE GIT_VERSION_FOUND
 		ERROR_QUIET
