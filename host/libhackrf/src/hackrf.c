@@ -39,6 +39,8 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSI
 	#define strcasecmp           _stricmp
 #endif
 #include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
 
 #ifdef HACKRF_BIG_ENDIAN
 	#define TO_LE(x)     __builtin_bswap32(x)
@@ -142,7 +144,12 @@ typedef enum {
 	HACKRF_HW_SYNC_MODE_ON = 1,
 } hackrf_hw_sync_mode;
 
+/* Default number of RX/TX transfers in flight. More transfers let the host
+ * tolerate longer scheduling stalls before the device buffer overflows
+ * (4 x 256 KiB = 26 ms at 20 Msps). Override with HACKRF_TRANSFER_COUNT
+ * (1..TRANSFER_COUNT_MAX). */
 #define TRANSFER_COUNT        4
+#define TRANSFER_COUNT_MAX    32
 #define TRANSFER_BUFFER_SIZE  262144
 #define USB_MAX_SERIAL_LENGTH 32
 #define HACKRF_RX_IQ_BLOCK_BYTES 0x4000
@@ -170,7 +177,8 @@ struct hackrf_device {
 	void* rx_ctx;
 	void* tx_ctx;
 	volatile bool do_exit;
-	unsigned char buffer[TRANSFER_COUNT * TRANSFER_BUFFER_SIZE];
+	unsigned char* buffer;          /* transfer_count * TRANSFER_BUFFER_SIZE */
+	uint32_t transfer_count;
 	bool transfers_setup;           /* true if the USB transfers have been setup */
 	pthread_mutex_t transfer_lock;  /* must be held to cancel or restart transfers */
 	volatile int active_transfers;  /* number of active transfers */
@@ -407,7 +415,7 @@ static int cancel_transfers(hackrf_device* device)
 		// while we're in the middle of trying to cancel them all.
 		pthread_mutex_lock(&device->transfer_lock);
 
-		for (transfer_index = 0; transfer_index < TRANSFER_COUNT;
+		for (transfer_index = 0; transfer_index < device->transfer_count;
 		     transfer_index++) {
 			if (device->transfers[transfer_index] != NULL) {
 				libusb_cancel_transfer(device->transfers[transfer_index]);
@@ -441,7 +449,7 @@ static int free_transfers(hackrf_device* device)
 
 	if (device->transfers != NULL) {
 		// libusb_close() should free all transfers referenced from this array.
-		for (transfer_index = 0; transfer_index < TRANSFER_COUNT;
+		for (transfer_index = 0; transfer_index < device->transfer_count;
 		     transfer_index++) {
 			if (device->transfers[transfer_index] != NULL) {
 				libusb_free_transfer(device->transfers[transfer_index]);
@@ -462,15 +470,15 @@ static int allocate_transfers(hackrf_device* const device)
 	if (device->transfers == NULL) {
 		uint32_t transfer_index;
 		device->transfers = (struct libusb_transfer**) calloc(
-			TRANSFER_COUNT,
+			device->transfer_count,
 			sizeof(struct libusb_transfer*));
 		if (device->transfers == NULL) {
 			return HACKRF_ERROR_NO_MEM;
 		}
 
-		memset(device->buffer, 0, TRANSFER_COUNT * TRANSFER_BUFFER_SIZE);
+		memset(device->buffer, 0, device->transfer_count * TRANSFER_BUFFER_SIZE);
 
-		for (transfer_index = 0; transfer_index < TRANSFER_COUNT;
+		for (transfer_index = 0; transfer_index < device->transfer_count;
 		     transfer_index++) {
 			device->transfers[transfer_index] = libusb_alloc_transfer(0);
 			if (device->transfers[transfer_index] == NULL) {
@@ -524,7 +532,7 @@ static int prepare_transfers(
 	// transfers were made ready to submit at this stage.
 
 	if (endpoint_address == TX_ENDPOINT_ADDRESS) {
-		for (transfer_index = 0; transfer_index < TRANSFER_COUNT;
+		for (transfer_index = 0; transfer_index < device->transfer_count;
 		     transfer_index++) {
 			hackrf_transfer transfer = {
 				.device = device,
@@ -546,7 +554,7 @@ static int prepare_transfers(
 
 	} else {
 		// For RX, all transfers are already ready for use.
-		ready_transfers = TRANSFER_COUNT;
+		ready_transfers = device->transfer_count;
 	}
 
 	// Now everything is ready, go ahead and submit the ready transfers. We must hold
@@ -577,7 +585,7 @@ static int prepare_transfers(
 		// We should only continue streaming if all transfers were made ready
 		// and submitted above. Otherwise, set streaming to false so that the
 		// libusb completion callback won't submit further transfers.
-		device->streaming = (ready_transfers == TRANSFER_COUNT);
+		device->streaming = (ready_transfers == device->transfer_count);
 		device->transfers_setup = true;
 
 		// If we're not continuing streaming, follow up with a flush if needed.
@@ -916,6 +924,24 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 	}
 #endif
 
+	lib_device->transfer_count = TRANSFER_COUNT;
+	{
+		const char* env = getenv("HACKRF_TRANSFER_COUNT");
+		if (env != NULL) {
+			long n = strtol(env, NULL, 10);
+			if (n >= 1 && n <= TRANSFER_COUNT_MAX)
+				lib_device->transfer_count = (uint32_t) n;
+		}
+	}
+	lib_device->buffer = (unsigned char*) malloc(
+		(size_t) lib_device->transfer_count * TRANSFER_BUFFER_SIZE);
+	if (lib_device->buffer == NULL) {
+		free(lib_device);
+		libusb_release_interface(usb_device, 0);
+		libusb_close(usb_device);
+		return HACKRF_ERROR_NO_MEM;
+	}
+
 	lib_device->usb_device = usb_device;
 	lib_device->usb_api_version = device_descriptor.bcdDevice;
 	lib_device->transfers = NULL;
@@ -956,6 +982,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = pthread_mutex_init(&lib_device->transfer_lock, NULL);
 	if (result != 0) {
+		free(lib_device->buffer);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -964,6 +991,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = pthread_cond_init(&lib_device->all_finished_cv, NULL);
 	if (result != 0) {
+		free(lib_device->buffer);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -972,6 +1000,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = allocate_transfers(lib_device);
 	if (result != 0) {
+		free(lib_device->buffer);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -980,6 +1009,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = create_transfer_thread(lib_device);
 	if (result != 0) {
+		free(lib_device->buffer);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -2274,6 +2304,20 @@ static void* transfer_threadproc(void* arg)
 	if (pthread_sigmask(SIG_BLOCK, &signal_mask, NULL) != 0) {
 		return NULL;
 	}
+	{
+		/* Optional real-time priority for the USB event thread, so that
+		 * completions are serviced even when all cores are busy.
+		 * HACKRF_RT_PRIORITY=1..99 (needs CAP_SYS_NICE or an rtprio limit). */
+		const char* env = getenv("HACKRF_RT_PRIORITY");
+		if (env != NULL) {
+			struct sched_param param = {.sched_priority = atoi(env)};
+			if (param.sched_priority > 0 &&
+			    pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0) {
+				fprintf(stderr, "libhackrf: could not set SCHED_FIFO %d\n",
+					param.sched_priority);
+			}
+		}
+	}
 #endif
 
 	while (device->do_exit == false) {
@@ -2664,6 +2708,7 @@ int ADDCALL hackrf_close(hackrf_device* device)
 		pthread_mutex_destroy(&device->transfer_lock);
 		pthread_cond_destroy(&device->all_finished_cv);
 
+		free(device->buffer);
 		free(device);
 	}
 	open_devices--;
@@ -3408,8 +3453,7 @@ size_t ADDCALL hackrf_get_transfer_buffer_size(hackrf_device* device)
  */
 uint32_t ADDCALL hackrf_get_transfer_queue_depth(hackrf_device* device)
 {
-	(void) device;
-	return TRANSFER_COUNT;
+	return device->transfer_count;
 }
 
 int ADDCALL hackrf_board_rev_read(hackrf_device* device, uint8_t* value)
