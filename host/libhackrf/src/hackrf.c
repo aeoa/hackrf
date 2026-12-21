@@ -179,6 +179,7 @@ struct hackrf_device {
 	volatile bool do_exit;
 	unsigned char* buffer;          /* transfer_count * TRANSFER_BUFFER_SIZE */
 	uint32_t transfer_count;
+	bool buffer_is_dev_mem;         /* buffer from libusb_dev_mem_alloc */
 	bool transfers_setup;           /* true if the USB transfers have been setup */
 	pthread_mutex_t transfer_lock;  /* must be held to cancel or restart transfers */
 	volatile int active_transfers;  /* number of active transfers */
@@ -402,6 +403,25 @@ static int transfers_check_setup(hackrf_device* device)
  * Returns HACKRF_SUCCESS if OK, HACKRF_ERROR_OTHER if the
  * transfers aren't currently setup.
  */
+static void free_device_buffer(hackrf_device* device, libusb_device_handle* usb_device)
+{
+	if (device->buffer == NULL)
+		return;
+#if LIBUSB_API_VERSION >= 0x01000105
+	if (device->buffer_is_dev_mem) {
+		libusb_dev_mem_free(
+			usb_device,
+			device->buffer,
+			(size_t) device->transfer_count * TRANSFER_BUFFER_SIZE);
+		device->buffer = NULL;
+		return;
+	}
+#endif
+	(void) usb_device;
+	free(device->buffer);
+	device->buffer = NULL;
+}
+
 static int cancel_transfers(hackrf_device* device)
 {
 	uint32_t transfer_index;
@@ -933,8 +953,25 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 				lib_device->transfer_count = (uint32_t) n;
 		}
 	}
-	lib_device->buffer = (unsigned char*) malloc(
-		(size_t) lib_device->transfer_count * TRANSFER_BUFFER_SIZE);
+	/* Prefer zero-copy buffers (usbfs mmap) so that submitting a transfer
+	 * does not make the kernel allocate and copy a 256 KiB bounce buffer:
+	 * under memory pressure that allocation can stall in reclaim or
+	 * compaction for tens of milliseconds and overflow the device buffer.
+	 * HACKRF_NO_ZEROCOPY=1 disables it. */
+	lib_device->buffer = NULL;
+	lib_device->buffer_is_dev_mem = false;
+#if LIBUSB_API_VERSION >= 0x01000105
+	if (getenv("HACKRF_NO_ZEROCOPY") == NULL) {
+		lib_device->buffer = libusb_dev_mem_alloc(
+			usb_device,
+			(size_t) lib_device->transfer_count * TRANSFER_BUFFER_SIZE);
+		lib_device->buffer_is_dev_mem = (lib_device->buffer != NULL);
+	}
+#endif
+	if (lib_device->buffer == NULL) {
+		lib_device->buffer = (unsigned char*) malloc(
+			(size_t) lib_device->transfer_count * TRANSFER_BUFFER_SIZE);
+	}
 	if (lib_device->buffer == NULL) {
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
@@ -982,7 +1019,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = pthread_mutex_init(&lib_device->transfer_lock, NULL);
 	if (result != 0) {
-		free(lib_device->buffer);
+		free_device_buffer(lib_device, usb_device);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -991,7 +1028,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = pthread_cond_init(&lib_device->all_finished_cv, NULL);
 	if (result != 0) {
-		free(lib_device->buffer);
+		free_device_buffer(lib_device, usb_device);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -1000,7 +1037,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = allocate_transfers(lib_device);
 	if (result != 0) {
-		free(lib_device->buffer);
+		free_device_buffer(lib_device, usb_device);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -1009,7 +1046,7 @@ static int hackrf_open_setup(libusb_device_handle* usb_device, hackrf_device** d
 
 	result = create_transfer_thread(lib_device);
 	if (result != 0) {
-		free(lib_device->buffer);
+		free_device_buffer(lib_device, usb_device);
 		free(lib_device);
 		libusb_release_interface(usb_device, 0);
 		libusb_close(usb_device);
@@ -2697,6 +2734,7 @@ int ADDCALL hackrf_close(hackrf_device* device)
 		 * also cancel any pending transmit/receive transfers.
 		 */
 		result2 = kill_transfer_thread(device);
+		free_device_buffer(device, device->usb_device);
 		if (device->usb_device != NULL) {
 			libusb_release_interface(device->usb_device, 0);
 			libusb_close(device->usb_device);
@@ -2708,7 +2746,6 @@ int ADDCALL hackrf_close(hackrf_device* device)
 		pthread_mutex_destroy(&device->transfer_lock);
 		pthread_cond_destroy(&device->all_finished_cv);
 
-		free(device->buffer);
 		free(device);
 	}
 	open_devices--;
