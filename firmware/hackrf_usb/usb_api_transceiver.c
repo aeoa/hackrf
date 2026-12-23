@@ -74,12 +74,17 @@
 	(RX_METADATA_LONGEST_SHORTFALL_WORD + 1U)
 #define RX_METADATA_FILTERED_SOURCE1_WORD \
 	(RX_METADATA_FILTERED_SOURCE0_WORD + 1U)
+#define RX_METADATA_RETUNE_COUNT_WORD \
+	(RX_METADATA_FILTERED_SOURCE1_WORD + 1U)
+#define RX_METADATA_RETUNE_INFO_WORD (RX_METADATA_RETUNE_COUNT_WORD + 1U)
+#define RX_METADATA_RETUNE_START_WORD (RX_METADATA_RETUNE_INFO_WORD + 1U)
+#define RX_METADATA_RETUNE_END_WORD (RX_METADATA_RETUNE_START_WORD + 1U)
 #define RX_METADATA_MAGIC 0xDEADBEEFU
 #define RX_FIRST_SAMPLE_RING_BLOCKS (RX_METADATA_GROUP_BLOCKS * 2U)
 #define RX_FIRST_SAMPLE_RING_MASK (RX_FIRST_SAMPLE_RING_BLOCKS - 1U)
 
 typedef char rx_metadata_must_fit[
-	(RX_METADATA_FILTERED_SOURCE1_WORD <
+	(RX_METADATA_RETUNE_END_WORD <
 	 (RX_METADATA_SIZE / sizeof(uint32_t))) ? 1 : -1];
 
 #define BUF_HALF_MASK (USB_SAMP_BUFFER_SIZE >> 1)
@@ -92,6 +97,120 @@ bool auto_tx_flush = true;
 volatile uint32_t dma_started, dma_pending, usb_started, usb_completed;
 
 static uint32_t receiver_first_samples[RX_FIRST_SAMPLE_RING_BLOCKS];
+
+/*
+ * Timed retune queue (Trinam). The host queues "at sample N tune to F" entries
+ * a little ahead of time; rx_mode() applies each one when the sample counter
+ * reaches N and reports, in the RX metadata block, how many it has applied and
+ * the sample indices at which the last one started and finished. Sample
+ * indices are in the stream's 31-bit epoch (the same values as the metadata
+ * first-sample words). Single producer (USB ISR), single consumer (rx_mode).
+ */
+#define RETUNE_QUEUE_LEN 32U
+#define RETUNE_SAMPLE_MASK 0x7FFFFFFFU
+#define RETUNE_LATE_SAMPLES 1000U
+#define RETUNE_FLAG_LATE (1U << 0)
+#define RETUNE_FLAG_OVERFLOW (1U << 1)
+
+struct retune_entry {
+	uint32_t sample;  /* apply when the sample counter reaches this index */
+	uint32_t band;    /* host's band id, echoed in the metadata */
+	uint64_t freq_hz; /* centre frequency, as for SET_FREQ */
+};
+
+static struct retune_entry retune_rx_buffer;
+static struct retune_entry retune_queue[RETUNE_QUEUE_LEN];
+static volatile uint32_t retune_head; /* written by the USB ISR */
+static volatile uint32_t retune_tail; /* written by rx_mode */
+static volatile uint32_t retune_flags;
+static uint32_t retune_count;
+static uint32_t retune_last_info;
+static uint32_t retune_last_start;
+static uint32_t retune_last_end;
+/* Absolute sample index minus (m0_count >> 1): it includes the samples the M0
+ * skipped in shortfalls. Updated at every 16 KiB block boundary. */
+static volatile uint32_t rx_sample_offset;
+
+static uint32_t rx_sample_now(void)
+{
+	return ((m0_state.m0_count >> 1) + rx_sample_offset) & RETUNE_SAMPLE_MASK;
+}
+
+static void retune_queue_reset(void)
+{
+	retune_tail = retune_head;
+	retune_flags = 0;
+	retune_count = 0;
+	retune_last_info = 0;
+	retune_last_start = 0;
+	retune_last_end = 0;
+}
+
+usb_request_status_t usb_vendor_request_queue_retune(
+	usb_endpoint_t* const endpoint,
+	const usb_transfer_stage_t stage)
+{
+	/* wValue 1 clears the queue (no data stage); otherwise 16 bytes follow. */
+	if (endpoint->setup.value == 1U) {
+		if (stage == USB_TRANSFER_STAGE_SETUP) {
+			retune_tail = retune_head;
+			usb_transfer_schedule_ack(endpoint->in);
+		}
+		return USB_REQUEST_STATUS_OK;
+	}
+	if (endpoint->setup.length != sizeof(struct retune_entry)) {
+		return USB_REQUEST_STATUS_STALL;
+	}
+	if (stage == USB_TRANSFER_STAGE_SETUP) {
+		usb_transfer_schedule_block(
+			endpoint->out,
+			&retune_rx_buffer,
+			sizeof(retune_rx_buffer),
+			NULL,
+			NULL);
+	} else if (stage == USB_TRANSFER_STAGE_DATA) {
+		uint32_t const head = retune_head;
+		if (head - retune_tail >= RETUNE_QUEUE_LEN) {
+			retune_flags |= RETUNE_FLAG_OVERFLOW;
+		} else {
+			retune_queue[head % RETUNE_QUEUE_LEN] = retune_rx_buffer;
+			retune_head = head + 1U;
+		}
+		usb_transfer_schedule_ack(endpoint->in);
+	}
+	return USB_REQUEST_STATUS_OK;
+}
+
+/* Apply the next queued retune if its sample index has been reached. */
+static void retune_queue_service(void)
+{
+	uint32_t const tail = retune_tail;
+	if (tail == retune_head) {
+		return;
+	}
+	struct retune_entry const* const e = &retune_queue[tail % RETUNE_QUEUE_LEN];
+	uint32_t const now = rx_sample_now();
+	uint32_t const late = (now - e->sample) & RETUNE_SAMPLE_MASK;
+	if (late >= (RETUNE_SAMPLE_MASK >> 1)) {
+		return; /* not yet: "late" is a negative distance */
+	}
+	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_FREQUENCY_RF, e->freq_hz * FP_ONE_HZ);
+	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_FREQUENCY_IF, RADIO_UNSET);
+	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_FREQUENCY_LO, RADIO_UNSET);
+	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_IMAGE_REJECT, RADIO_UNSET);
+	radio_update(&radio);
+	retune_last_end = rx_sample_now();
+	retune_last_start = now;
+	if (late > RETUNE_LATE_SAMPLES) {
+		retune_flags |= RETUNE_FLAG_LATE;
+	}
+	retune_last_info = (e->band & 0xFFFFU) |
+		(((retune_head - tail - 1U) & 0xFFU) << 16) |
+		((retune_flags & 0xFFU) << 24);
+	retune_flags &= ~RETUNE_FLAG_LATE;
+	++retune_count;
+	retune_tail = tail + 1U;
+}
 static uint32_t receiver_metadata_buffers[2][RX_METADATA_SIZE / sizeof(uint32_t)];
 static volatile bool receiver_metadata_buffer_available[2] = {true, true};
 
@@ -670,8 +789,10 @@ void start_dma_if_possible(direction_t direction, size_t size)
 	    (dma_started & RX_IQ_BLOCK_MASK) == 0U) {
 		uint32_t const block_number = dma_started >> RX_IQ_BLOCK_SHIFT;
 		uint32_t const sample_buffer_block = block_number & 0x1U;
+		uint32_t const first_sample = block_first_sample(sample_buffer_block);
 		receiver_first_samples[block_number & RX_FIRST_SAMPLE_RING_MASK] =
-			block_first_sample(sample_buffer_block);
+			first_sample;
+		rx_sample_offset = first_sample - (dma_started >> 1);
 	}
 
 	transceiver_start_dma(src, dest, size);
@@ -738,6 +859,10 @@ static bool start_rx_usb_if_possible(uint32_t seq, uint32_t* metadata_sequence)
 		sample_counter_capture_filtered(0U);
 	header[RX_METADATA_FILTERED_SOURCE1_WORD] =
 		sample_counter_capture_filtered(1U);
+	header[RX_METADATA_RETUNE_COUNT_WORD] = retune_count;
+	header[RX_METADATA_RETUNE_INFO_WORD] = retune_last_info;
+	header[RX_METADATA_RETUNE_START_WORD] = retune_last_start;
+	header[RX_METADATA_RETUNE_END_WORD] = retune_last_end;
 	receiver_metadata_buffer_available[metadata_index] = false;
 
 	if (!receiver_transfer_schedule(
@@ -788,6 +913,8 @@ void rx_mode(uint32_t seq)
 	receiver_metadata_buffer_available[0] = true;
 	receiver_metadata_buffer_available[1] = true;
 	transceiver_startup(TRANSCEIVER_MODE_RX);
+	retune_queue_reset();
+	rx_sample_offset = 0;
 	sample_counter_capture_enable();
 
 	baseband_streaming_enable(&sgpio_config);
@@ -797,6 +924,7 @@ void rx_mode(uint32_t seq)
 		if (!start_rx_usb_if_possible(seq, &metadata_sequence)) {
 			break;
 		}
+		retune_queue_service();
 		radio_update(&radio);
 	}
 

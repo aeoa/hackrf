@@ -1772,6 +1772,23 @@ extern ADDAPI int ADDCALL hackrf_usb_api_version_read(
 extern ADDAPI int ADDCALL hackrf_set_freq(hackrf_device* device, const uint64_t freq_hz);
 
 /**
+ * Queue a timed retune (Trinam firmware): while receiving, the HackRF tunes to
+ * @p freq_hz when its sample counter reaches @p sample_index (stream sample
+ * index, 31-bit epoch, as in the RX metadata). Entries are applied in order;
+ * the firmware holds 32. RX metadata words 124-127 report the number applied,
+ * band id | queue fill << 16 | flags << 24 (bit 0 late, bit 1 overflow), and
+ * the sample indices at which the last retune started and finished.
+ */
+extern ADDAPI int ADDCALL hackrf_queue_retune(
+	hackrf_device* device,
+	const uint32_t sample_index,
+	const uint32_t band_id,
+	const uint64_t freq_hz);
+
+/** Drop all queued, not yet applied timed retunes. */
+extern ADDAPI int ADDCALL hackrf_clear_retune_queue(hackrf_device* device);
+
+/**
  * Set the center frequency via explicit tuning
  * 
  * Center frequency is set to \f$f_{center} = f_{IF} + k\cdot f_{LO}\f$ where \f$k\in\left\{-1; 0; 1\right\}\f$, depending on the value of @p path. See the documentation of @ref rf_path_filter for details

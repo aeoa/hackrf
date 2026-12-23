@@ -123,6 +123,7 @@ typedef enum {
 	HACKRF_VENDOR_REQUEST_RADIO_WRITE_REG = 59,
 	HACKRF_VENDOR_REQUEST_RADIO_READ_REG = 60,
 	HACKRF_VENDOR_REQUEST_GET_BUFFER_SIZE = 61,
+	HACKRF_VENDOR_REQUEST_QUEUE_RETUNE = 62,
 } hackrf_vendor_request;
 
 #define USB_CONFIG_STANDARD 0x1
@@ -2006,6 +2007,59 @@ int ADDCALL hackrf_set_freq(hackrf_device* device, const uint64_t freq_hz)
 	} else {
 		return HACKRF_SUCCESS;
 	}
+}
+
+struct retune_entry_params {
+	uint32_t sample;  /* stream sample index (31-bit epoch) to retune at */
+	uint32_t band;    /* caller's band id, echoed in the RX metadata */
+	uint64_t freq_hz; /* centre frequency */
+};
+
+int ADDCALL hackrf_queue_retune(
+	hackrf_device* device,
+	const uint32_t sample_index,
+	const uint32_t band_id,
+	const uint64_t freq_hz)
+{
+	struct retune_entry_params params;
+	int result;
+	params.sample = TO_LE(sample_index & 0x7FFFFFFFU);
+	params.band = TO_LE(band_id);
+	params.freq_hz = TO_LE64(freq_hz);
+	result = libusb_control_transfer(
+		device->usb_device,
+		LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR |
+			LIBUSB_RECIPIENT_DEVICE,
+		HACKRF_VENDOR_REQUEST_QUEUE_RETUNE,
+		0,
+		0,
+		(unsigned char*) &params,
+		sizeof(params),
+		DEFAULT_REQUEST_TIMEOUT);
+	if (result < (int) sizeof(params)) {
+		last_libusb_error = result;
+		return HACKRF_ERROR_LIBUSB;
+	}
+	return HACKRF_SUCCESS;
+}
+
+int ADDCALL hackrf_clear_retune_queue(hackrf_device* device)
+{
+	int result = libusb_control_transfer(
+		device->usb_device,
+		LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR |
+			LIBUSB_RECIPIENT_DEVICE,
+		HACKRF_VENDOR_REQUEST_QUEUE_RETUNE,
+		1,
+		0,
+		NULL,
+		0,
+		DEFAULT_REQUEST_TIMEOUT);
+	if (result != 0) {
+		last_libusb_error = result;
+		return HACKRF_ERROR_LIBUSB;
+	}
+	return HACKRF_SUCCESS;
 }
 
 struct set_freq_explicit_params {
