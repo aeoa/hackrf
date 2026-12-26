@@ -122,9 +122,13 @@ static uint32_t receiver_first_samples[RX_FIRST_SAMPLE_RING_BLOCKS];
 #define RETUNE_FLAG_LATE (1U << 0)
 #define RETUNE_FLAG_OVERFLOW (1U << 1)
 
+/* band: bits 0-9 id, 16-18 LNA gain / 8 dB, 19-23 VGA gain / 2 dB, 24 amplifier,
+ * 31 the gain is valid. Without bit 31 the gain stays and bits 0-15 are the id. */
+#define RETUNE_HAS_GAIN (1U << 31)
+
 struct retune_entry {
 	uint32_t sample;  /* apply when the sample counter reaches this index */
-	uint32_t band;    /* host's band id, echoed in the metadata */
+	uint32_t band;    /* host's band id, echoed in the metadata; with RETUNE_HAS_GAIN also the gain */
 	uint64_t freq_hz; /* centre frequency, as for SET_FREQ */
 };
 
@@ -154,6 +158,10 @@ static uint32_t rx_sample_now(void)
 #define RF_EVENT_RING_LEN 16U
 #define RF_EVENT_RETUNE (1U << 28) /* | band | queue fill << 16 | flags << 24 */
 #define RF_EVENT_GAIN (2U << 28)   /* | LNA dB | VGA dB << 8 | amplifier << 16 */
+/* A retune that also set the gain, one event so that short dwells don't fill the
+ * list: | band | queue fill << 10 | LNA / 8 << 15 | VGA / 2 << 18 |
+ * amplifier << 23 | flags << 24. The gain is what the radio has afterwards. */
+#define RF_EVENT_RETUNE_GAIN (3U << 28)
 
 struct rf_event {
 	uint32_t info;
@@ -291,6 +299,12 @@ static void retune_queue_service(void)
 	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_FREQUENCY_IF, RADIO_UNSET);
 	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_FREQUENCY_LO, RADIO_UNSET);
 	radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_IMAGE_REJECT, RADIO_UNSET);
+	bool const has_gain = (e->band & RETUNE_HAS_GAIN) != 0U;
+	if (has_gain) {
+		radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_GAIN_RX_RF, (e->band >> 24) & 1U);
+		radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_GAIN_RX_IF, ((e->band >> 16) & 7U) * 8U);
+		radio_reg_write(&radio, RADIO_BANK_REQUESTED, RADIO_GAIN_RX_BB, ((e->band >> 19) & 31U) * 2U);
+	}
 	radio_update(&radio);
 	retune_last_end = rx_sample_now();
 	retune_last_start = now;
@@ -302,11 +316,24 @@ static void retune_queue_service(void)
 		((retune_flags & 0xFFU) << 24);
 	retune_flags &= ~RETUNE_FLAG_LATE;
 	++retune_count;
-	rf_event_push(
-		RF_EVENT_RETUNE | (retune_last_info & 0x0FFFFFFFU),
-		retune_last_start,
-		retune_last_end);
-	rf_note_gain(now); /* a gain change that the same radio_update() applied */
+	if (has_gain) {
+		rf_gain = rx_gain_now();
+		rf_event_push(
+			RF_EVENT_RETUNE_GAIN | (e->band & 0x3FFU) |
+				(((retune_last_info >> 16) & 31U) << 10) |
+				(((rf_gain >> 3) & 7U) << 15) |
+				(((rf_gain >> 9) & 31U) << 18) |
+				(((rf_gain >> 16) & 1U) << 23) |
+				(retune_last_info & 0x0F000000U),
+			retune_last_start,
+			retune_last_end);
+	} else {
+		rf_event_push(
+			RF_EVENT_RETUNE | (retune_last_info & 0x0FFFFFFFU),
+			retune_last_start,
+			retune_last_end);
+		rf_note_gain(now); /* a gain change that the same radio_update() applied */
+	}
 	retune_tail = tail + 1U;
 }
 static uint32_t receiver_metadata_buffers[2][RX_METADATA_SIZE / sizeof(uint32_t)];

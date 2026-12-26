@@ -1778,6 +1778,10 @@ extern ADDAPI int ADDCALL hackrf_set_freq(hackrf_device* device, const uint64_t 
  * the firmware holds 32. RX metadata words 124-127 report the number applied,
  * band id | queue fill << 16 | flags << 24 (bit 0 late, bit 1 overflow), and
  * the sample indices at which the last retune started and finished.
+ *
+ * With bit 31 of @p band_id set the retune also sets the gain: bits 0-9 band
+ * id, 16-18 LNA gain / 8 dB, 19-23 VGA gain / 2 dB, 24 amplifier. Firmware
+ * without this ignores bits 16-31.
  */
 extern ADDAPI int ADDCALL hackrf_queue_retune(
 	hackrf_device* device,
