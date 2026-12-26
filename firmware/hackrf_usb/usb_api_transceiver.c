@@ -60,6 +60,13 @@
 #define RX_METADATA_GROUP_BLOCKS 16U
 #define RX_METADATA_GROUP_MAGIC 0x47525010U
 #define RX_METADATA_MAX_EVENTS 96U
+/* The last 24 of the 96 edge slots hold a list of RF events (retunes, gain
+ * changes): magic | number in this header, gain now, sequence number of the
+ * first, then info, start and end sample index of each. */
+#define RX_METADATA_MAX_EDGES 72U
+#define RX_METADATA_RF_WORD (3U + RX_METADATA_MAX_EDGES)
+#define RX_METADATA_RF_MAGIC 0x52460000U
+#define RX_METADATA_RF_EVENTS 7U
 #define RX_METADATA_DROPPED_WORD (3U + RX_METADATA_MAX_EVENTS)
 #define RX_METADATA_HIGH_WATER_WORD (RX_METADATA_DROPPED_WORD + 1U)
 #define RX_METADATA_CAPACITY_WORD (RX_METADATA_HIGH_WATER_WORD + 1U)
@@ -86,6 +93,9 @@
 typedef char rx_metadata_must_fit[
 	(RX_METADATA_RETUNE_END_WORD <
 	 (RX_METADATA_SIZE / sizeof(uint32_t))) ? 1 : -1];
+typedef char rf_events_must_fit[
+	(RX_METADATA_RF_WORD + 3U + 3U * RX_METADATA_RF_EVENTS <=
+	 RX_METADATA_DROPPED_WORD) ? 1 : -1];
 
 #define BUF_HALF_MASK (USB_SAMP_BUFFER_SIZE >> 1)
 
@@ -136,8 +146,91 @@ static uint32_t rx_sample_now(void)
 	return ((m0_state.m0_count >> 1) + rx_sample_offset) & RETUNE_SAMPLE_MASK;
 }
 
+/*
+ * RF events for the RX metadata. Only rx_mode() and what it calls use these.
+ * The ring keeps the newest events that no header has carried yet; the
+ * sequence number shows the host when older ones were overwritten.
+ */
+#define RF_EVENT_RING_LEN 16U
+#define RF_EVENT_RETUNE (1U << 28) /* | band | queue fill << 16 | flags << 24 */
+#define RF_EVENT_GAIN (2U << 28)   /* | LNA dB | VGA dB << 8 | amplifier << 16 */
+
+struct rf_event {
+	uint32_t info;
+	uint32_t start; /* sample index before the change */
+	uint32_t end;   /* and when all registers were written */
+};
+
+static struct rf_event rf_events[RF_EVENT_RING_LEN];
+static uint32_t rf_event_head;
+static uint32_t rf_event_tail;
+static uint32_t rf_gain;
+
+static uint32_t rx_gain_now(void)
+{
+	uint32_t const lna =
+		radio_reg_read(&radio, RADIO_BANK_APPLIED, RADIO_GAIN_RX_IF);
+	uint32_t const vga =
+		radio_reg_read(&radio, RADIO_BANK_APPLIED, RADIO_GAIN_RX_BB);
+	uint32_t const amp =
+		radio_reg_read(&radio, RADIO_BANK_APPLIED, RADIO_GAIN_RX_RF);
+	return (lna & 0xFFU) | ((vga & 0xFFU) << 8) | ((amp & 0xFFU) << 16);
+}
+
+static void rf_event_push(uint32_t info, uint32_t start, uint32_t end)
+{
+	struct rf_event* const e = &rf_events[rf_event_head % RF_EVENT_RING_LEN];
+	e->info = info;
+	e->start = start;
+	e->end = end;
+	++rf_event_head;
+	if (rf_event_head - rf_event_tail > RF_EVENT_RING_LEN) {
+		rf_event_tail = rf_event_head - RF_EVENT_RING_LEN;
+	}
+}
+
+static void rf_note_gain(uint32_t start)
+{
+	uint32_t const gain = rx_gain_now();
+	if (gain != rf_gain) {
+		rf_gain = gain;
+		rf_event_push(RF_EVENT_GAIN | gain, start, rx_sample_now());
+	}
+}
+
+/* radio_update() while receiving: records when a gain change took effect. */
+static void rx_radio_update(void)
+{
+	uint32_t const start = rx_sample_now();
+	if (radio_update(&radio)) {
+		rf_note_gain(start);
+	}
+}
+
+static void rf_events_to_header(uint32_t* const words)
+{
+	uint32_t n = rf_event_head - rf_event_tail;
+	if (n > RX_METADATA_RF_EVENTS) {
+		n = RX_METADATA_RF_EVENTS; /* the rest goes into the next header */
+	}
+	words[0] = RX_METADATA_RF_MAGIC | n;
+	words[1] = rf_gain;
+	words[2] = rf_event_tail;
+	for (uint32_t i = 0; i < n; ++i) {
+		struct rf_event const* const e =
+			&rf_events[rf_event_tail % RF_EVENT_RING_LEN];
+		words[3U + 3U * i] = e->info;
+		words[4U + 3U * i] = e->start;
+		words[5U + 3U * i] = e->end;
+		++rf_event_tail;
+	}
+}
+
 static void retune_queue_reset(void)
 {
+	rf_event_head = 0;
+	rf_event_tail = 0;
+	rf_gain = rx_gain_now();
 	retune_tail = retune_head;
 	retune_flags = 0;
 	retune_count = 0;
@@ -209,6 +302,11 @@ static void retune_queue_service(void)
 		((retune_flags & 0xFFU) << 24);
 	retune_flags &= ~RETUNE_FLAG_LATE;
 	++retune_count;
+	rf_event_push(
+		RF_EVENT_RETUNE | (retune_last_info & 0x0FFFFFFFU),
+		retune_last_start,
+		retune_last_end);
+	rf_note_gain(now); /* a gain change that the same radio_update() applied */
 	retune_tail = tail + 1U;
 }
 static uint32_t receiver_metadata_buffers[2][RX_METADATA_SIZE / sizeof(uint32_t)];
@@ -734,7 +832,7 @@ static bool receiver_transfer_schedule(
 				user_data) == 0) {
 			return true;
 		}
-		radio_update(&radio);
+		rx_radio_update();
 	}
 	return false;
 }
@@ -847,7 +945,8 @@ static bool start_rx_usb_if_possible(uint32_t seq, uint32_t* metadata_sequence)
 	}
 	header[2] = sample_counter_capture_drain_packed(
 		&header[3],
-		RX_METADATA_MAX_EVENTS);
+		RX_METADATA_MAX_EDGES);
+	rf_events_to_header(&header[RX_METADATA_RF_WORD]);
 	header[RX_METADATA_DROPPED_WORD] = sample_counter_capture_dropped();
 	header[RX_METADATA_HIGH_WATER_WORD] = sample_counter_capture_high_water();
 	header[RX_METADATA_CAPACITY_WORD] = sample_counter_capture_capacity();
@@ -925,7 +1024,7 @@ void rx_mode(uint32_t seq)
 			break;
 		}
 		retune_queue_service();
-		radio_update(&radio);
+		rx_radio_update();
 	}
 
 	sample_counter_capture_disable();
