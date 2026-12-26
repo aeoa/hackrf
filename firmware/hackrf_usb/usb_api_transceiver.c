@@ -832,6 +832,9 @@ static bool receiver_transfer_schedule(
 				user_data) == 0) {
 			return true;
 		}
+		/* Waiting for a free transfer takes up to 0.4 ms after every
+		 * metadata block: retunes must not wait for it. */
+		retune_queue_service();
 		rx_radio_update();
 	}
 	return false;
